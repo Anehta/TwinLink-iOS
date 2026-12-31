@@ -63,7 +63,18 @@ enum Subscription {
     private var loginGeneration = 0
     private var lastStats = Date.distantPast
     private var awaitingConnection = false
-    private var groupID: String { (Bundle.main.bundleIdentifier ?? "") + ".PacketTunnel" }
+    // A different signing team can supply its own explicit child identifier.
+    // Take the identifier from our embedded provider, never from a subscription.
+    private static let providerID: String? = {
+        guard let parent = Bundle.main.bundleIdentifier,
+              let plugins = Bundle.main.builtInPlugInsURL,
+              let child = Bundle(url: plugins.appendingPathComponent("PacketTunnel.appex")),
+              let id = child.bundleIdentifier, id.hasPrefix(parent + "."),
+              let ext = child.object(forInfoDictionaryKey: "NSExtension") as? [String: Any],
+              ext["NSExtensionPointIdentifier"] as? String == "com.apple.networkextension.packet-tunnel"
+        else { return nil }
+        return id
+    }()
 
     var active: Bool { status == .connected || status == .reasserting }
     var locked: Bool { busy || working || (status != .disconnected && status != .invalid) }
@@ -106,6 +117,7 @@ enum Subscription {
         let probe = "proxies: [{name: Test, type: anytls, server: node.test, port: 443, password: example}]"
         let routing = Routing(yaml: probe, mode: "node", node: "Test")
         do {
+            guard Self.providerID != nil else { throw LinkError("无法识别内置 VPN 扩展") }
             let result = try await Core.query(Request(op: "inspect", settings: routing))
             guard result.summary?.anytls == 1, result.summary?.nodes.first?.name == "Test" else {
                 throw LinkError("网络核心自检失败")
@@ -117,9 +129,13 @@ enum Subscription {
     }
     #endif
     func refreshManager() async {
+        guard let providerID = Self.providerID else {
+            issue = "未找到匹配的 VPN 扩展，请检查安装包及两个目标的签名。"
+            return
+        }
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            manager = managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == groupID }
+            manager = managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == providerID }
             changed()
         } catch { issue = "无法读取 VPN 配置。请确认当前签名包含 Network Extension 权限。" }
     }
@@ -292,10 +308,11 @@ enum Subscription {
         busy = true
         defer { busy = false }
         do {
+            guard let providerID = Self.providerID else { throw LinkError("无法识别内置 VPN 扩展，请检查安装包") }
             _ = try await Core.query(Request(op: "validate", settings: profile.routing))
             let m = manager ?? NETunnelProviderManager()
             let proto = NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = groupID
+            proto.providerBundleIdentifier = providerID
             proto.serverAddress = "TwinLink"
             proto.disconnectOnSleep = false
             m.localizedDescription = "TwinLink"

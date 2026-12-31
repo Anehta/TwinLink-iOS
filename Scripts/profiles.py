@@ -56,6 +56,7 @@ $content = $cms.ContentInfo.Content
 @dataclass(frozen=True, repr=False)
 class Pair:
     base: str
+    tunnel: str
     prefix: str
     team: str
     debug: bool
@@ -66,7 +67,7 @@ class Pair:
         return self.prefix + "." + self.base + ".shared"
 
     def entitlements(self, extension):
-        name = self.base + (SUFFIX if extension else "")
+        name = self.tunnel if extension else self.base
         return {
             "application-identifier": self.prefix + "." + name,
             "com.apple.developer.team-identifier": self.team,
@@ -101,12 +102,13 @@ def verify_pair(app, extension):
         parsed.append((team[0], prefix[0], bundle, bool(ent.get("get-task-allow", False))))
     team, prefix, base, debug = parsed[0]
     require(parsed[1][:2] == (team, prefix), "两个目标必须来自同一团队且有相同 App ID 前缀")
-    require(parsed[1][2] == base + SUFFIX, "VPN 扩展的 Bundle ID 应是主 App 的 ID 加 .PacketTunnel")
+    tunnel = parsed[1][2]
+    require(tunnel.startswith(base + "."), "VPN 扩展须有独立的 Bundle ID，以主 App 的完整 ID 和点号开头")
     require(parsed[1][3] == debug, "两个描述文件的签名类型不同")
     require(set(app["ProvisionedDevices"]) & set(extension["ProvisionedDevices"]), "两个描述文件没有共同的测试设备")
     certs = frozenset(app.get("DeveloperCertificates", [])) & frozenset(extension.get("DeveloperCertificates", []))
     require(certs and all(isinstance(c, bytes) and c for c in certs), "两个描述文件没有共同的签名证书")
-    pair = Pair(base, prefix, team, debug, certs)
+    pair = Pair(base, tunnel, prefix, team, debug, certs)
     for doc in (app, extension):
         groups = doc["Entitlements"].get("keychain-access-groups", [])
         require(pair.group in groups or prefix + ".*" in groups, "描述文件不允许共享相同的钥匙串组")

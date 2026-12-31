@@ -48,7 +48,7 @@ def configure(folder, profile, pair, extension, tmp):
     values = plistlib.loads(info.read_bytes())
     if extension:
         require(values["NSExtension"]["NSExtensionPointIdentifier"] == "com.apple.networkextension.packet-tunnel", "扩展类型错误")
-    values["CFBundleIdentifier"] = pair.base + (".PacketTunnel" if extension else "")
+    values["CFBundleIdentifier"] = pair.tunnel if extension else pair.base
     values["TwinKeychainGroup"] = pair.group
     info.write_bytes(plistlib.dumps(values, fmt=plistlib.FMT_BINARY))
     shutil.copyfile(profile, folder / "embedded.mobileprovision")

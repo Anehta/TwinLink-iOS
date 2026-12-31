@@ -13,7 +13,9 @@
 | Keychain Access Group | 同一 App ID 前缀 + 主 Bundle ID + `.shared` | 与主 App 一致 |
 | 设备 | 包含目标 iPhone | 包含同一台 iPhone |
 
-两份文件的团队、App ID 前缀和签名类型需一致。仅有通配符证书、通用安装工具或单个描述文件一般无法完成这两个目标的签名。不要删除 VPN 扩展或相关权限。
+两份文件的团队、App ID 前缀和签名类型需一致。新团队可以自行选择主 App 的 ID 和扩展后缀。例如主 App 使用 `org.example.twinlink` 时，扩展可使用 `org.example.twinlink.vpn`。签名脚本按两份描述文件写入包内标识和共享钥匙串组，启动时从内置的 PacketTunnel.appex 读取实际扩展标识。无需改动苹果签发的描述文件。
+
+两个程序可以共用同一张签名证书。一个固定 App ID 的描述文件只授权对应的程序。请保留两个目标、各自的独立 ID 和 Packet Tunnel 权限。请勿将同一个描述文件重复使用或删掉扩展。参考 [Apple 对 App ID 的说明](https://developer.apple.com/help/glossary/app-id/)。
 
 在 Windows 或 Mac 用 Python 3.10+ 运行下列检查。路径指向仓库外自己的文件。
 
