@@ -23,7 +23,7 @@ def verify(app, sdk):
         executable = folder / info["CFBundleExecutable"]
         assert executable.is_file() and executable.stat().st_size > 1024*1024
         assert info["DTPlatformName"] == sdk
-        subprocess.run(["xcrun","lipo","-verify_arch","arm64",str(executable)], check=True)
+        subprocess.run(["xcrun","lipo",str(executable),"-verify_arch","arm64"], check=True)
         print(info["CFBundleName"], sdk, "arm64", executable.stat().st_size, "bytes")
     assert (app/"LICENSE.txt").is_file() and (app/"ThirdParty.txt").is_file()
     assert (app/"Assets.car").is_file()
