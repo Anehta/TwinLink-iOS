@@ -48,6 +48,14 @@ func (s *echoServer) HandleTCPConn(c net.Conn, m *C.Metadata) {
 	}
 	_, _ = io.Copy(c, c)
 }
+func (s *echoServer) HandleUDPPacket(p C.UDPPacket, m *C.Metadata) {
+	defer p.Drop()
+	select {
+	case s.arrived <- "udp:" + m.RemoteAddress():
+	default:
+	}
+	_, _ = p.WriteBack(p.Data(), m.UDPAddr())
+}
 func check(t *testing.T, e error) {
 	t.Helper()
 	if e != nil {
@@ -194,6 +202,11 @@ func resolve(t *testing.T, client *netstack.Net, name string) *dns.Msg {
 // Both TCP flows begin at a virtual IP stack. Nothing connects to a real
 // control plane, subscription provider, public DNS server or user machine.
 func TestOneTunnelWithAnyTLSAndWireGuard(t *testing.T) {
+	for _, mode := range []string{"node", "rules"} {
+		t.Run(mode, func(t *testing.T) { exercisePaths(t, mode) })
+	}
+}
+func exercisePaths(t *testing.T, mode string) {
 	local := netip.MustParseAddr("100.82.7.2")
 	remote := netip.MustParseAddr("100.82.7.3")
 	r, e := NewRouter()
@@ -202,6 +215,11 @@ func TestOneTunnelWithAnyTLSAndWireGuard(t *testing.T) {
 	check(t, r.Configure(local.String()+"/16", "", nil))
 	attachMesh(t, r, local, remote)
 	settings, cert, arrived := makeNode(t)
+	if mode == "rules" {
+		settings.Mode = "rules"
+		settings.YAML += "proxy-groups:\n  - {type: select, name: Switch, proxies: [REJECT, LocalTest]}\nrules: ['MATCH,Switch']\n"
+		settings.Selection = map[string]string{"Switch": "LocalTest"}
+	}
 	hosts := HostTable{"node.test": {"127.0.0.1"}, "terminal.mesh.test": {remote.String()}}
 	internet, e := startInternet(r, settings, hosts, "mesh.test", t.TempDir())
 	check(t, e)
@@ -237,6 +255,27 @@ func TestOneTunnelWithAnyTLSAndWireGuard(t *testing.T) {
 	}
 	if len(arrived) != 0 || r.meshTX.Load() == 0 || r.internetTX.Load() == 0 || r.rx.Load() == 0 {
 		t.Fatal("missing or misrouted packet stream")
+	}
+	udp, e := client.DialUDPAddrPort(netip.AddrPort{}, netip.MustParseAddrPort(public))
+	check(t, e)
+	defer udp.Close()
+	_ = udp.SetDeadline(time.Now().Add(4 * time.Second))
+	payload := rand.Text()
+	_, e = udp.Write([]byte(payload))
+	check(t, e)
+	buf := make([]byte, 256)
+	n, e := udp.Read(buf)
+	check(t, e)
+	if string(buf[:n]) != payload {
+		t.Fatal("UDP echo integrity failure")
+	}
+	select {
+	case v := <-arrived:
+		if v != "udp:"+public {
+			t.Fatal("unexpected UDP target", v)
+		}
+	default:
+		t.Fatal("no AnyTLS UDP stream")
 	}
 	res := resolve(t, client, "terminal.mesh.test.")
 	if len(res.Answer) != 1 || !strings.Contains(res.Answer[0].String(), remote.String()) {

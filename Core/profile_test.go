@@ -56,10 +56,56 @@ dns: {listen: localhost:15353}
 			t.Fatal("unsafe profile accepted")
 		}
 	}
-	for _, bad := range []string{strings.Replace(raw, "udp: true", "certificate: /tmp/private", 1), strings.Replace(raw, "udp: true", "dialer-proxy: Alpha", 1), strings.Replace(raw, "server: node.test", "server: 127.0.0.1", 1)} {
+	for _, bad := range []string{
+		strings.Replace(raw, "udp: true", "certificate: /tmp/private", 1),
+		strings.Replace(raw, "udp: true", "plugin-opts: {Private_Key: local-file}", 1),
+		strings.Replace(raw, "type: anytls", "type: ssh", 1),
+		strings.Replace(raw, "udp: true", "dialer-proxy: Alpha", 1),
+		strings.Replace(raw, "server: node.test", "server: 127.0.0.1", 1),
+		strings.Replace(raw, "port: 443", "port: 70000", 1),
+	} {
 		if _, e := prepare(Settings{Mode: "node", YAML: bad, Node: "Alpha"}, nil, ""); e == nil {
 			t.Fatal("unsafe node accepted")
 		}
+	}
+	withProvider := raw + "rule-providers:\n  remote: {type: http, behavior: classical, url: https://rules.example.invalid/set, Path: bad-local-file, Header: {X-Test: [test-value]}}\n"
+	b, e = prepare(Settings{Mode: "rules", YAML: withProvider}, HostTable{}, "")
+	if e != nil || strings.Contains(string(b), "bad-local-file") || strings.Contains(string(b), "test-value") || !strings.Contains(string(b), "./rules/rule-0.dat") {
+		t.Fatal("provider was not isolated")
+	}
+	mixed, e := Inspect(strings.Replace(raw, "skip-cert-verify", "Skip_Cert_Verify", 1))
+	if e != nil || !mixed.Nodes[1].Unverified {
+		t.Fatal("missing certificate warning")
+	}
+}
+
+func TestRouterFailsClosedOnReconnect(t *testing.T) {
+	r, e := NewRouter()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer r.Close()
+	private := packet("100.82.7.22")
+	r.Send(private)
+	if e = r.Configure("100.82.7.2/16", "", nil); e != nil {
+		t.Fatal(e)
+	}
+	r.Send(private)
+	r.ready.Store(true)
+	r.Send(private)
+	r.ready.Store(false)
+	r.Send(private)
+	if r.internetTX.Load() != 0 || len(r.proxy.rx.packets) != 0 || r.dropped.Load() < 3 {
+		t.Fatal("private packet leaked into internet queue")
+	}
+	r.Send(packet("203.0.113.8"))
+	if len(r.proxy.rx.packets) != 1 {
+		t.Fatal("unrelated destination unusable during reconnect")
+	}
+	r.Close()
+	r.Close()
+	if n := r.Receive(make([]byte, 2048)); n != 0 {
+		t.Fatal("reader did not stop")
 	}
 }
 

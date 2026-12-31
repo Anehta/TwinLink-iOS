@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -56,7 +57,32 @@ type profile struct {
 }
 
 func str(v any) string { s, _ := v.(string); return s }
-func yes(v any) bool   { return strings.EqualFold(fmt.Sprint(v), "true") || fmt.Sprint(v) == "1" }
+func yes(v any) bool   { b, _ := strconv.ParseBool(fmt.Sprint(v)); return b }
+
+func walkOptions(value any, visit func(string, any) bool) bool {
+	switch v := value.(type) {
+	case YAMLMap:
+		for k, val := range v {
+			key := strings.ToLower(strings.ReplaceAll(k, "_", "-"))
+			if visit(key, val) || walkOptions(val, visit) {
+				return true
+			}
+		}
+	case []any:
+		for _, x := range v {
+			if walkOptions(x, visit) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func unverified(n YAMLMap) bool {
+	return walkOptions(n, func(key string, v any) bool {
+		return (key == "skip-cert-verify" || key == "insecure") && yes(v)
+	})
+}
 func inspect(raw string) (*profile, Summary, error) {
 	view := Summary{Nodes: []Node{}, Groups: []Group{}}
 	if len(raw) == 0 || len(raw) > MaxSubscription || !utf8.ValidString(raw) {
@@ -69,25 +95,26 @@ func inspect(raw string) (*profile, Summary, error) {
 	if len(p.Nodes) == 0 {
 		return nil, view, errors.New("订阅没有内联 proxies 节点，请选择 Clash Meta 完整订阅")
 	}
-	if len(p.Nodes) > 2048 || len(p.Rules) > 65000 {
+	if len(p.Nodes) > 2048 || len(p.Rules) > 65000 || len(p.Groups) > 512 || len(p.RuleProviders) > 256 {
 		return nil, view, errors.New("配置过大，请在订阅中精简节点或规则")
 	}
 	used := map[string]bool{"DIRECT": true, "REJECT": true, "PASS": true, "GLOBAL": true, "REJECT-DROP": true, "COMPATIBLE": true}
 	for i, n := range p.Nodes {
 		name := str(n["name"])
 		kind := strings.ToLower(str(n["type"]))
-		if strings.TrimSpace(name) == "" || strings.ContainsAny(name, "\n\r\x00") || kind == "" || used[name] {
+		if strings.TrimSpace(name) == "" || len(name) > 512 || strings.ContainsAny(name, "\n\r\x00") || kind == "" || used[name] {
 			return nil, view, fmt.Errorf("第 %d 个节点的名称或类型无效，或名称重复", i+1)
 		}
 		used[name] = true
 		n["type"] = kind
 		if kind == "anytls" {
-			if str(n["server"]) == "" || n["port"] == nil || n["password"] == nil || fmt.Sprint(n["password"]) == "" {
+			port, err := strconv.ParseUint(fmt.Sprint(n["port"]), 10, 16)
+			if strings.TrimSpace(str(n["server"])) == "" || err != nil || port == 0 || n["password"] == nil || fmt.Sprint(n["password"]) == "" {
 				return nil, view, fmt.Errorf("第 %d 个 AnyTLS 节点缺少服务器、端口或密码", i+1)
 			}
 			view.AnyTLS++
 		}
-		view.Nodes = append(view.Nodes, Node{name, kind, yes(n["skip-cert-verify"])})
+		view.Nodes = append(view.Nodes, Node{name, kind, unverified(n)})
 	}
 	view.Rules = len(p.Rules)
 	if len(p.Rules) == 0 {
@@ -97,6 +124,12 @@ func inspect(raw string) (*profile, Summary, error) {
 		view.RuleError = "订阅引用了外部节点提供者，请使用内联订阅或单节点模式"
 	}
 	for _, g := range p.Groups {
+		name := str(g["name"])
+		if name == "" || used[name] {
+			view.RuleError = "策略组名称为空或重复，请改选单个节点"
+			continue
+		}
+		used[name] = true
 		if str(g["type"]) != "select" {
 			continue
 		}
@@ -126,13 +159,18 @@ func httpsURL(s string) bool {
 	return e == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil
 }
 func safeNode(n YAMLMap) error {
-	for _, key := range []string{"certificate", "private-key", "ca", "ca-str", "client-cert", "client-key", "routing-mark", "interface-name", "iptable", "external-controller"} {
-		if _, ok := n[key]; ok {
-			return fmt.Errorf("节点包含本地敏感选项 %s，请使用普通客户端订阅", key)
+	if walkOptions(n, func(k string, _ any) bool {
+		switch k {
+		case "certificate", "private-key", "ca", "ca-str", "client-cert", "client-key", "routing-mark", "interface-name", "iptable", "external-controller", "state-dir", "cert-file", "key-file", "config-file":
+			return true
 		}
+		return false
+	}) {
+		return errors.New("节点包含本地文件或系统选项，请使用普通客户端订阅")
 	}
 	switch str(n["type"]) {
-	case "direct", "reject", "pass", "dns", "ssh", "wireguard", "tailscale", "relay", "tor", "script":
+	case "anytls", "ss", "ssr", "socks5", "http", "vmess", "vless", "snell", "trojan", "hysteria", "hysteria2", "tuic", "shadowquic", "gost-relay", "mieru", "sudoku", "masque", "trusttunnel":
+	default:
 		return errors.New("该节点类型不适用于此客户端")
 	}
 	if ip, err := netip.ParseAddr(strings.Trim(str(n["server"]), "[]")); err == nil {
@@ -243,12 +281,20 @@ func prepare(s Settings, hosts HostTable, suffix string) ([]byte, error) {
 			}
 			sort.Strings(keys)
 			for i, k := range keys {
-				r := p.RuleProviders[k].(YAMLMap)
-				delete(r, "path")
-				delete(r, "header")
+				raw := p.RuleProviders[k].(YAMLMap)
+				r := YAMLMap{}
+				for _, key := range []string{"type", "behavior", "format", "payload"} {
+					if val, ok := raw[key]; ok {
+						r[key] = val
+					}
+				}
 				if str(r["type"]) == "http" {
+					r["url"] = raw["url"]
+					r["size-limit"] = MaxSubscription
+					r["interval"] = 86400
 					r["path"] = fmt.Sprintf("./rules/rule-%d.dat", i)
 				}
+				p.RuleProviders[k] = r
 			}
 			cfg["rule-providers"] = p.RuleProviders
 		}

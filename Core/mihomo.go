@@ -4,6 +4,11 @@ package core
 import (
 	"context"
 	"errors"
+	"net/netip"
+	"os"
+	"sync"
+	"time"
+
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
@@ -12,19 +17,26 @@ import (
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
 	tun "github.com/metacubex/sing-tun"
-	"net/netip"
-	"os"
-	"sync"
-	"time"
 )
 
 // Mihomo has process-global resolver and tunnel state. The Network Extension
 // owns one engine; the settings app only inspects the YAML.
 type internet struct {
-	cancel context.CancelFunc
-	stack  tun.Stack
-	device *proxyTun
-	once   sync.Once
+	cancel  context.CancelFunc
+	stack   tun.Stack
+	device  *proxyTun
+	proxies map[string]C.Proxy
+	once    sync.Once
+}
+
+// Explicitly release adapters before the next start. Otherwise a Go finalizer
+// may log a closed connection while the next engine is setting its log level.
+func closeAdapters(proxies map[string]C.Proxy) {
+	for _, proxy := range proxies {
+		if proxy != nil {
+			_ = proxy.Close()
+		}
+	}
 }
 
 func startInternet(router *Router, settings Settings, hosts HostTable, suffix, dir string) (*internet, error) {
@@ -41,6 +53,12 @@ func startInternet(router *Router, settings Settings, hosts HostTable, suffix, d
 	if e != nil {
 		return nil, errors.New("Mihomo 拒绝了配置，请检查节点类型、证书及分流规则，或改选单个节点")
 	}
+	initialized := false
+	defer func() {
+		if !initialized {
+			closeAdapters(conf.Proxies)
+		}
+	}()
 	if settings.Mode == "rules" {
 		for k, v := range settings.Selection {
 			p, ok := conf.Proxies[k]
@@ -77,8 +95,15 @@ func startInternet(router *Router, settings Settings, hosts HostTable, suffix, d
 		_ = stack.Close()
 		return nil, errors.New("无法启动用户态网络栈")
 	}
-	return &internet{stack: stack, cancel: cancel, device: router.proxy}, nil
+	initialized = true
+	return &internet{stack: stack, cancel: cancel, device: router.proxy, proxies: conf.Proxies}, nil
 }
 func (c *internet) close() {
-	c.once.Do(func() { c.cancel(); _ = c.device.Close(); _ = c.stack.Close(); executor.Shutdown() })
+	c.once.Do(func() {
+		c.cancel()
+		_ = c.device.Close()
+		_ = c.stack.Close()
+		closeAdapters(c.proxies)
+		executor.Shutdown()
+	})
 }

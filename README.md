@@ -44,7 +44,7 @@ cd Core
 go test -mod=readonly -race -v ./...
 ```
 
-Linux 集成测试临时创建两个 WireGuard 端点、一个启用 TLS 校验的 AnyTLS 回显端和一个用户态 IP 客户端。私网与外网 TCP 流共享同一数据入口，也测试私网 DNS 和未知名称。本地测试不需要真实账户。构建和回环测试均不能替代 iPhone 上的 VPN 权限、实际管理服务、内存、漫游和后台稳定性测试。
+Linux 集成测试临时创建两个 WireGuard 端点、一个启用 TLS 校验的 AnyTLS 回显端和一个用户态 IP 客户端。单节点和订阅策略组模式分别测试私网与外网 TCP 回显、AnyTLS UDP、私网 DNS、未知名称及断线时的数据隔离。本地测试不需要真实账户。构建和回环测试均不能替代 iPhone 上的 VPN 权限、实际管理服务、内存、漫游和后台稳定性测试。
 
 ## 许可
 
