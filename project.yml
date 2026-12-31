@@ -1,0 +1,63 @@
+name: TwinLink
+options:
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  developmentLanguage: zh-Hans
+settings:
+  base:
+    BASE_BUNDLE_ID: app.twinlink.client
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: 1
+    TARGETED_DEVICE_FAMILY: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    CODE_SIGN_ENTITLEMENTS: Support/TwinLink.entitlements
+    SWIFT_OBJC_BRIDGING_HEADER: Shared/TwinLink.h
+    ENABLE_BITCODE: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    LIBRARY_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/build/$(PLATFORM_NAME)"
+    OTHER_LDFLAGS: "$(inherited) -ltwinlink -lresolv -lc++ -framework Foundation -framework CoreFoundation -framework Security -framework SystemConfiguration -framework CFNetwork -framework Network -framework NetworkExtension -framework UIKit"
+    SUPPORTS_MACCATALYST: NO
+    GENERATE_INFOPLIST_FILE: NO
+    ENABLE_DEBUG_DYLIB: NO
+targets:
+  TwinLink:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Shared
+      - path: build/Assets.xcassets
+        buildPhase: resources
+      - path: build/LICENSE.txt
+        buildPhase: resources
+      - path: build/ThirdParty.txt
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(BASE_BUNDLE_ID)"
+        INFOPLIST_FILE: Support/App.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - target: PacketTunnel
+        embed: true
+  PacketTunnel:
+    type: app-extension
+    platform: iOS
+    sources: [Extension, Shared]
+    settings:
+      base:
+        INFOPLIST_FILE: Support/Extension.plist
+        PRODUCT_BUNDLE_IDENTIFIER: "$(BASE_BUNDLE_ID).PacketTunnel"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+schemes:
+  TwinLink:
+    build:
+      targets:
+        TwinLink: all
+    run:
+      config: Debug
+    archive:
+      config: Release

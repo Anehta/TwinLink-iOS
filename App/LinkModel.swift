@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import Foundation
+import NetworkExtension
+import SwiftUI
+
+private final class HTTPSOnly: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        let url = request.url
+        completionHandler(url?.scheme?.lowercased() == "https" && url?.user == nil && url?.password == nil ? request : nil)
+    }
+}
+
+enum Subscription {
+    static func download(_ link: String) async throws -> String {
+        guard let url = URL(string: link), url.scheme?.lowercased() == "https",
+              url.host != nil, url.user == nil, url.password == nil else {
+            throw LinkError("请输入 HTTPS 格式的 Clash / Mihomo 订阅链接")
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 22
+        config.timeoutIntervalForResource = 45
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        let session = URLSession(configuration: config, delegate: HTTPSOnly(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        req.setValue("clash.meta/TwinLink", forHTTPHeaderField: "User-Agent")
+        do {
+            let (bytes, result) = try await session.bytes(for: req)
+            guard let http = result as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw LinkError("订阅服务器拒绝了请求，请确认链接是否有效")
+            }
+            let limit = 4 * 1024 * 1024
+            guard result.expectedContentLength <= Int64(limit) else { throw LinkError("订阅超过 4 MiB") }
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < limit else { throw LinkError("订阅超过 4 MiB") }
+                data.append(byte)
+            }
+            guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
+                throw LinkError("订阅内容不是有效的 UTF-8 文本")
+            }
+            return text
+        } catch let issue as LinkError { throw issue }
+        catch { throw LinkError("订阅下载失败，请检查网络、证书或链接") }
+    }
+}
+
+@MainActor final class LinkModel: ObservableObject {
+    @Published private(set) var profile = Profile()
+    @Published private(set) var summary: Preview?
+    @Published private(set) var stats: Reply?
+    @Published private(set) var status: NEVPNStatus = .disconnected
+    @Published private(set) var busy = false
+    @Published private(set) var working = false
+    @Published private(set) var loginLink: URL?
+    @Published private(set) var loginCode = ""
+    @Published var issue: String?
+    private var manager: NETunnelProviderManager?
+    private var loginGeneration = 0
+    private var lastStats = Date.distantPast
+    private var awaitingConnection = false
+    private var groupID: String { (Bundle.main.bundleIdentifier ?? "") + ".PacketTunnel" }
+
+    var active: Bool { status == .connected || status == .reasserting }
+    var locked: Bool { busy || working || (status != .disconnected && status != .invalid) }
+    var title: String {
+        switch status {
+        case .connected: return stats?.online == false ? "私网重连中" : "已连接"
+        case .connecting, .reasserting: return "连接中"
+        case .disconnecting: return "正在断开"
+        default: return profile.identity.isEmpty ? "等待设置" : "未连接"
+        }
+    }
+    var modeText: String {
+        switch profile.routing.mode {
+        case "rules": return "订阅规则"
+        case "node": return profile.routing.node
+        default: return "直连"
+        }
+    }
+    var ready: Bool { !profile.identity.isEmpty }
+
+    func load() async {
+        do {
+            profile = try Vault.load()
+            if !profile.routing.yaml.isEmpty {
+                summary = try await Core.query(Request(op: "inspect", settings: profile.routing)).summary
+            }
+        } catch { report(error) }
+        await refreshManager()
+    }
+    func refreshManager() async {
+        do {
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            manager = managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == groupID }
+            changed()
+        } catch { issue = "无法读取 VPN 配置。请确认当前签名包含 Network Extension 权限。" }
+    }
+    func changed() {
+        let new = manager?.connection.status ?? .disconnected
+        if status != new { status = new }
+        if active {
+            awaitingConnection = false
+            fetchStats()
+        } else {
+            if stats != nil { stats = nil }
+            if awaitingConnection && new == .disconnected {
+                awaitingConnection = false
+                if #available(iOS 16.0, *) {
+                    manager?.connection.fetchLastDisconnectError { [weak self] error in
+                        guard error != nil else { return }
+                        Task { @MainActor in
+                            self?.issue = "VPN 启动未完成。请检查 NetBird 登录、网络和订阅，或先选直连测试私网。"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    private func fetchStats() {
+        guard Date().timeIntervalSince(lastStats) > 1.5,
+              let session = manager?.connection as? NETunnelProviderSession else { return }
+        lastStats = Date()
+        try? session.sendProviderMessage(Data("stats".utf8)) { [weak self] data in
+            guard let data, let reply = try? JSONDecoder().decode(Reply.self, from: data) else { return }
+            Task { @MainActor in
+                if self?.active == true { self?.stats = reply }
+            }
+        }
+    }
+    func report(_ error: Error) {
+        issue = (error as? LinkError)?.detail ?? "操作未完成，请检查设备权限和网络"
+    }
+    private func save(_ updated: Profile) throws {
+        try Vault.save(updated)
+        profile = updated
+    }
+    func cancelLogin() {
+        loginGeneration += 1
+        loginCode = ""
+        loginLink = nil
+        working = false
+        _ = try? Core.call(Request(op: "cancel"))
+    }
+    func login(management: String, device: String, method: String, key: String) async -> Bool {
+        guard !locked else { return false }
+        working = true
+        loginGeneration += 1
+        let attempt = loginGeneration
+        let url = management.trimmingCharacters(in: .whitespacesAndNewlines)
+        let device = device.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previous = url == profile.management ? profile.identity : ""
+        defer {
+            if attempt == loginGeneration { cancelLogin() }
+        }
+        do {
+            _ = try Core.call(Request(op: "login", identity: previous, management: url, device: device, key: key, method: method))
+            while attempt == loginGeneration {
+                try await Task.sleep(nanoseconds: 750_000_000)
+                guard attempt == loginGeneration else { return false }
+                let state = try Core.call(Request(op: "status"))
+                if let link = state.link, !link.isEmpty, let value = URL(string: link), value.scheme == "https" {
+                    loginLink = value
+                    loginCode = state.code ?? ""
+                }
+                if let identity = state.identity, !identity.isEmpty {
+                    var next = profile
+                    next.management = url
+                    next.device = device
+                    next.identity = identity
+                    try save(next)
+                    return true
+                }
+            }
+        } catch {
+            if attempt == loginGeneration && !(error is CancellationError) { report(error) }
+        }
+        return false
+    }
+    func forgetMesh() {
+        guard !locked else { return }
+        do {
+            var next = profile
+            next.identity = ""
+            next.management = ""
+            next.device = Profile().device
+            next.routing.privateRoutes = []
+            try save(next)
+        } catch { report(error) }
+    }
+    func clearAll() async {
+        guard !locked else { return }
+        do {
+            try Vault.clear()
+            profile = Profile()
+            summary = nil
+            if let manager {
+                try await manager.removeFromPreferences()
+                self.manager = nil
+            }
+            changed()
+        } catch { report(error) }
+    }
+    func importProfile(link: String) async -> Bool {
+        guard !locked else { return false }
+        busy = true
+        defer { busy = false }
+        do {
+            let link = link.trimmingCharacters(in: .whitespacesAndNewlines)
+            let raw = try await Subscription.download(link)
+            var next = profile
+            next.subscription = link
+            next.routing.yaml = raw
+            guard let view = try await Core.query(Request(op: "inspect", settings: next.routing)).summary else {
+                throw LinkError("无法读取节点")
+            }
+            let previous = summary
+            if !view.nodes.contains(where: { $0.name == next.routing.node }) {
+                next.routing.node = view.nodes.first(where: { $0.kind == "anytls" && !$0.unverified })?.name
+                    ?? view.nodes.first(where: { !$0.unverified })?.name ?? view.nodes.first?.name ?? ""
+            }
+            next.routing.selection = next.routing.selection.filter { name, value in
+                view.groups.contains { $0.name == name && $0.choices.contains(value) }
+            }
+            if previous == nil || (next.routing.mode == "rules" && !view.ruleError.isEmpty) {
+                next.routing.mode = "node"
+            }
+            next.lastImport = Date()
+            try save(next)
+            summary = view
+            return true
+        } catch { report(error); return false }
+    }
+    func forgetSubscription() {
+        guard !locked else { return }
+        do {
+            var next = profile
+            next.subscription = ""
+            next.lastImport = nil
+            let routes = next.routing.privateRoutes
+            next.routing = Routing()
+            next.routing.privateRoutes = routes
+            try save(next)
+            summary = nil
+        } catch { report(error) }
+    }
+    func update(mode: String? = nil, node: String? = nil, group: (String, String)? = nil, routes: [String]? = nil) {
+        guard !locked else { return }
+        var next = profile
+        if let mode { next.routing.mode = mode }
+        if let node { next.routing.node = node }
+        if let group { next.routing.selection[group.0] = group.1 }
+        if let routes { next.routing.privateRoutes = routes }
+        do { try save(next) } catch { report(error) }
+    }
+    func toggle() async {
+        guard !busy && !working else { return }
+        if active || status == .connecting {
+            awaitingConnection = false
+            manager?.connection.stopVPNTunnel()
+            changed()
+            return
+        }
+        guard !locked && ready else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            _ = try await Core.query(Request(op: "validate", settings: profile.routing))
+            let m = manager ?? NETunnelProviderManager()
+            let proto = NETunnelProviderProtocol()
+            proto.providerBundleIdentifier = groupID
+            proto.serverAddress = "TwinLink"
+            proto.disconnectOnSleep = false
+            m.localizedDescription = "TwinLink"
+            m.protocolConfiguration = proto
+            m.isEnabled = true
+            try await m.saveToPreferences()
+            try await m.loadFromPreferences()
+            manager = m
+            try m.connection.startVPNTunnel()
+            awaitingConnection = true
+            changed()
+        } catch {
+            awaitingConnection = false
+            if error is LinkError { report(error) }
+            else { issue = "无法启动 VPN。请允许添加 VPN 配置，并检查主应用和扩展的签名权限。" }
+        }
+    }
+}
