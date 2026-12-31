@@ -28,6 +28,9 @@ id_*
 *.mobileprovision
 *.provisionprofile
 *.age
+*.agekey
+__pycache__/
+*.pyc
 *.keychain*
 *.log
 *.db

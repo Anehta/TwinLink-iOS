@@ -22,7 +22,11 @@ TwinLink 在一个 iOS Packet Tunnel 中组合 NetBird 和 Mihomo。使用自建
 
 ## 构建和签名
 
-公开仓库可手动运行 **Actions → TwinLink unsigned iOS → Run workflow**。仅使用标准托管运行器。构建在设备 SDK 上链接主 App 和扩展，验证两份 Info.plist 及 arm64 程序。下载产物 `TwinLink-unsigned.ipa`。**未签名 IPA 无法直接在普通 iPhone 安装。**
+公开仓库可手动运行 **Actions → TwinLink iOS → Run workflow**。仅使用标准托管运行器。默认不签名。构建在设备 SDK 上链接主 App 和扩展，验证两份 Info.plist 及 arm64 程序。下载产物 `TwinLink-unsigned.ipa`。**未签名 IPA 无法直接在普通 iPhone 安装。**
+
+如果已有开发或 Ad Hoc 证书，可先在 Windows 离线核对两份描述文件，再按[可选签名指南](SIGNING.md)配置受保护的签名环境。签名任务在独立的 Mac 上运行，仅上传加密后的签名包。请勿启用缺少审核保护的签名任务。
+
+勾选 `simulator` 会再编译 arm64 模拟器版本。模拟器使用内存中的示例 YAML，经 Swift、C 和 Go 接口检查 AnyTLS 订阅解析与配置校验，保存首次启动截图。这个检查不会访问钥匙串、登录账号或启动系统 VPN。
 
 macOS 需要完整 Xcode、Go 1.27.5、Python 3 和 XcodeGen。项目由 `project.yml` 生成。
 

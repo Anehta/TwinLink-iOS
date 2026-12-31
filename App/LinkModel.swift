@@ -85,6 +85,12 @@ enum Subscription {
     var ready: Bool { !profile.identity.isEmpty }
 
     func load() async {
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("--core-smoke") {
+            await simulatorCheck()
+            return
+        }
+        #endif
         do {
             profile = try Vault.load()
             if !profile.routing.yaml.isEmpty {
@@ -93,6 +99,23 @@ enum Subscription {
         } catch { report(error) }
         await refreshManager()
     }
+    #if targetEnvironment(simulator)
+    // Exercise the real Swift -> C -> Go bridge without registering a peer,
+    // reading the device keychain or asking the simulator for VPN access.
+    private func simulatorCheck() async {
+        let probe = "proxies: [{name: Test, type: anytls, server: node.test, port: 443, password: example}]"
+        let routing = Routing(yaml: probe, mode: "node", node: "Test")
+        do {
+            let result = try await Core.query(Request(op: "inspect", settings: routing))
+            guard result.summary?.anytls == 1, result.summary?.nodes.first?.name == "Test" else {
+                throw LinkError("网络核心自检失败")
+            }
+            _ = try await Core.query(Request(op: "validate", settings: routing))
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            try Data("Swift-C-Go-AnyTLS-OK".utf8).write(to: docs.appendingPathComponent("bridge-check"), options: .atomic)
+        } catch { report(error) }
+    }
+    #endif
     func refreshManager() async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
