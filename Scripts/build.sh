@@ -3,9 +3,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 sdk="${1:-iphoneos}"
+arch=arm64
+goarch=arm64
 case "$sdk" in
   iphoneos) triple=arm64-apple-ios16.0; destination='generic/platform=iOS' ;;
-  iphonesimulator) triple=arm64-apple-ios16.0-simulator; destination='generic/platform=iOS Simulator' ;;
+  iphonesimulator)
+    case "$(uname -m)" in
+      arm64) ;;
+      x86_64) arch=x86_64; goarch=amd64 ;;
+      *) echo "Unsupported simulator host architecture" >&2; exit 2 ;;
+    esac
+    triple="$arch-apple-ios16.0-simulator"
+    destination='generic/platform=iOS Simulator'
+    ;;
   *) echo "Choose iphoneos or iphonesimulator" >&2; exit 2 ;;
 esac
 command -v xcodegen >/dev/null || { echo "Install XcodeGen with brew install xcodegen"; exit 2; }
@@ -14,7 +24,7 @@ export GOMAXPROCS="${GOMAXPROCS:-3}"
 root="$PWD"
 mkdir -p "build/$sdk"
 (
-  export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
+  export GOOS=ios GOARCH="$goarch" CGO_ENABLED=1
   export CC="$(xcrun --sdk "$sdk" -f clang)"
   export CXX="$(xcrun --sdk "$sdk" -f clang++)"
   export CGO_CFLAGS="-target $triple -isysroot $(xcrun --sdk "$sdk" --show-sdk-path)"
@@ -32,7 +42,7 @@ xcrun swift Scripts/icon.swift
 xcodegen generate --spec project.yml
 xcodebuild -project TwinLink.xcodeproj -scheme TwinLink -configuration Release \
   -sdk "$sdk" -destination "$destination" -derivedDataPath "$root/build/Derived-$sdk" \
-  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ARCHS="$arch" ONLY_ACTIVE_ARCH=YES \
   COMPILER_INDEX_STORE_ENABLE=NO -quiet build
 app="$root/build/Derived-$sdk/Build/Products/Release-$sdk/TwinLink.app"
 python3 Scripts/verify.py "$app" "$sdk"

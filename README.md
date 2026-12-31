@@ -26,7 +26,9 @@ TwinLink 在一个 iOS Packet Tunnel 中组合 NetBird 和 Mihomo。使用自建
 
 如果已有开发或 Ad Hoc 证书，可先在 Windows 离线核对两份描述文件，再按[可选签名指南](SIGNING.md)配置受保护的签名环境。签名任务在独立的 Mac 上运行，仅上传加密后的签名包。请勿启用缺少审核保护的签名任务。
 
-勾选 `simulator` 会再编译 arm64 模拟器版本。模拟器从内置扩展读取 VPN 标识，使用内存中的示例 YAML，经 Swift、C 和 Go 接口检查 AnyTLS 订阅解析与配置校验，保存首次启动截图。这个检查不会访问钥匙串、登录账号或启动系统 VPN。
+Apple 芯片运行器排队过长时，可选择标准运行器 `macos-26-intel`。无论构建主机使用哪种处理器，真机包均为 arm64。
+
+勾选 `simulator` 会再按构建主机的架构编译模拟器版本。模拟器从内置扩展读取 VPN 标识，使用内存中的示例 YAML，经 Swift、C 和 Go 接口检查 AnyTLS 订阅解析与配置校验，保存首次启动截图。这个检查不会访问钥匙串、登录账号或启动系统 VPN。
 
 macOS 需要完整 Xcode、Go 1.27.5、Python 3 和 XcodeGen。项目由 `project.yml` 生成。
 

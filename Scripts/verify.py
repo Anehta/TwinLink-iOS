@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate the actual Xcode product before it can be packaged."""
 import plistlib
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -10,6 +11,9 @@ def read(file):
         return plistlib.load(f)
 
 def verify(app, sdk):
+    assert sdk in ("iphoneos", "iphonesimulator")
+    arch = "arm64" if sdk == "iphoneos" else platform.machine()
+    assert arch in ("arm64", "x86_64")
     ext = app / "PlugIns" / "PacketTunnel.appex"
     a = read(app / "Info.plist")
     b = read(ext / "Info.plist")
@@ -23,8 +27,8 @@ def verify(app, sdk):
         executable = folder / info["CFBundleExecutable"]
         assert executable.is_file() and executable.stat().st_size > 1024*1024
         assert info["DTPlatformName"] == sdk
-        subprocess.run(["xcrun","lipo",str(executable),"-verify_arch","arm64"], check=True)
-        print(info["CFBundleName"], sdk, "arm64", executable.stat().st_size, "bytes")
+        subprocess.run(["xcrun","lipo",str(executable),"-verify_arch",arch], check=True)
+        print(info["CFBundleName"], sdk, arch, executable.stat().st_size, "bytes")
     assert (app/"LICENSE.txt").is_file() and (app/"ThirdParty.txt").is_file()
     assert (app/"Assets.car").is_file()
     for file in app.rglob("*"):
