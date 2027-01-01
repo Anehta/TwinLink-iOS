@@ -144,7 +144,7 @@ struct Dashboard: View {
                 if model.active {
                     NavigationLink { PeersView() } label: {
                         LinkRow(icon: "desktopcomputer", color: .orange, title: "私网设备",
-                                subtitle: "\(model.stats?.peers?.filter(\.online).count ?? 0) 台在线", detail: "查看")
+                                subtitle: model.stats?.peerSummary ?? "正在读取连接状态", detail: "查看")
                     }.buttonStyle(.plain).background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
                 }
                 Label("私网流量优先交给 NetBird。更换节点或策略前请先断开。", systemImage: "lock.shield")

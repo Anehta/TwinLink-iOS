@@ -24,8 +24,7 @@ func init() {
 	logrus.SetOutput(io.Discard)
 	runtime.GOMAXPROCS(2)
 	debug.SetMemoryLimit(31 << 20)
-	wgbackend.SetMaxBatchSizeOverride(1)
-	wgbackend.SetPreallocatedBuffersPerPool(4)
+	configureMobileWireGuard()
 	wgbackend.CreateTUNFromFile = newSocketTun
 }
 
@@ -275,16 +274,25 @@ func statistics() fields {
 		return fields{"ended": true}
 	}
 	r := c.router
+	// Refresh only on a foreground stats request. The SDK otherwise caches
+	// handshake times indefinitely, even when a relay transport is connected.
+	fresh := c.client.RefreshWireGuardStats() == nil
 	d := c.client.GetStatusDetails()
 	peers := make([]fields, 0, d.Size())
 	for i := 0; i < d.Size() && i < 200; i++ {
 		if p := d.Get(i); p != nil {
-			peers = append(peers, fields{"name": strings.TrimSuffix(p.FQDN, "."), "ip": address(p.IP), "online": strings.EqualFold(p.ConnStatus, "connected"), "relayed": p.Relayed})
+			peer := fields{"name": strings.TrimSuffix(p.FQDN, "."), "ip": address(p.IP), "state": strings.ToLower(p.ConnStatus), "relayed": p.Relayed}
+			if fresh {
+				if at, ok := handshakeUnix(p.LastWireguardHandshake); ok {
+					peer["lastHandshake"] = at
+				}
+			}
+			peers = append(peers, peer)
 		}
 	}
 	v4, _ := c.addresses()
 	lost := r.dropped.Load() + r.output.lost.Load() + r.mesh.lost.Load() + r.proxy.rx.lost.Load()
-	return fields{"online": r.ready.Load(), "ip": address(v4), "peers": peers, "meshTx": r.meshTX.Load(), "internetTx": r.internetTX.Load(), "rx": r.rx.Load(), "dropped": lost}
+	return fields{"online": r.ready.Load(), "ip": address(v4), "peers": peers, "meshTx": r.meshTX.Load(), "meshRx": r.meshRX.Load(), "internetTx": r.internetTX.Load(), "rx": r.rx.Load(), "dropped": lost}
 }
 func request(q Request) (fields, error) {
 	switch q.Op {

@@ -47,9 +47,23 @@ struct Preview: Decodable {
 struct MeshPeer: Decodable, Identifiable {
     let name: String
     let ip: String
-    let online: Bool
+    let state: String
     let relayed: Bool
+    let lastHandshake: Int64?
     var id: String { name + "/" + ip }
+    var linked: Bool { state == "connected" }
+    var label: String {
+        switch state {
+        case "connected": return relayed ? "中继" : "直连"
+        case "connecting": return "连接中"
+        case "idle": return "空闲"
+        default: return "状态未知"
+        }
+    }
+    var handshakeTime: Date? {
+        guard let lastHandshake, lastHandshake > 0 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(lastHandshake))
+    }
 }
 
 struct Reply: Decodable {
@@ -64,9 +78,16 @@ struct Reply: Decodable {
     var online: Bool?
     var peers: [MeshPeer]?
     var meshTx: Int64?
+    var meshRx: Int64?
     var internetTx: Int64?
     var rx: Int64?
     var dropped: Int64?
+
+    var peerSummary: String {
+        guard let peers else { return "正在读取连接状态" }
+        let linked = peers.filter(\.linked).count
+        return "\(peers.count) 台设备，\(linked) 条连接"
+    }
 }
 
 struct Request: Encodable {

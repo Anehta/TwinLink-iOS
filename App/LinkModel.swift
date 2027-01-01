@@ -123,6 +123,19 @@ enum Subscription {
                 throw LinkError("网络核心自检失败")
             }
             _ = try await Core.query(Request(op: "validate", settings: routing))
+            let sample = """
+            {"peers":[
+                {"name":"a","ip":"","state":"idle","relayed":false},
+                {"name":"b","ip":"","state":"connecting","relayed":false},
+                {"name":"c","ip":"","state":"connected","relayed":true,"lastHandshake":0},
+                {"name":"d","ip":"","state":"connected","relayed":false,"lastHandshake":1234567890}
+            ],"meshRx":456}
+            """
+            let status = try JSONDecoder().decode(Reply.self, from: Data(sample.utf8))
+            guard let peers = status.peers, peers.map(\.label) == ["空闲", "连接中", "中继", "直连"],
+                  peers[2].handshakeTime == nil, peers[3].handshakeTime != nil, status.meshRx == 456 else {
+                throw LinkError("私网设备状态自检失败")
+            }
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             try Data("Swift-C-Go-AnyTLS-OK".utf8).write(to: docs.appendingPathComponent("bridge-check"), options: .atomic)
         } catch { report(error) }

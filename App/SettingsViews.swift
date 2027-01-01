@@ -219,20 +219,37 @@ struct PeersView: View {
         List {
             Section {
                 LabeledContent("本机地址", value: model.stats?.ip ?? "—")
+                LabeledContent("私网发送", value: bytes(model.stats?.meshTx))
+                LabeledContent("私网接收", value: bytes(model.stats?.meshRx))
                 LabeledContent("丢弃的数据包", value: String(model.stats?.dropped ?? 0))
             }
-            Section("私网设备") {
+            Section {
                 ForEach(model.stats?.peers ?? []) { peer in
-                    HStack {
-                        Circle().fill(peer.online ? Color.accentTeal : .secondary).frame(width: 8, height: 8)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(peer.name.isEmpty ? peer.ip : peer.name)
-                            Text(peer.ip).font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Text(peer.name.isEmpty ? peer.ip : peer.name).font(.callout.weight(.medium))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            Text(peer.label).font(.caption.weight(.medium))
+                                .foregroundStyle(peer.linked ? Color.accentTeal : Color.secondary)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                        Spacer()
-                        Text(peer.online ? (peer.relayed ? "中继" : "直连") : "未连接").font(.caption).foregroundStyle(.secondary)
-                    }
+                        Text(peer.ip).font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                        if peer.linked {
+                            if let time = peer.handshakeTime {
+                                Text("上次握手 \(time.formatted(date: .omitted, time: .standard))")
+                                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            } else {
+                                Text(peer.lastHandshake == nil ? "握手状态未知" : "等待 WireGuard 握手")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
+                        }
+                    }.padding(.vertical, 3)
                 }
+            } header: {
+                Text("私网设备")
+            } footer: {
+                Text("空闲时，访问私网地址会触发连接。直连和中继表示传输方式。打开私网页面时，可观察上方的私网接收量是否增加。")
             }
         }.navigationTitle("私网设备").navigationBarTitleDisplayMode(.inline)
     }

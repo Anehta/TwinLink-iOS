@@ -8,12 +8,41 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/netbirdio/netbird/client/iface/wgbackend"
 	"golang.org/x/sys/unix"
 )
+
+func configureMobileWireGuard() {
+	// Use the same settings on the phone and in the relay integration tests.
+	// One reader each for TUN, IPv4, IPv6 and NetBird relay can already hold
+	// four buffers. A pool capped at four can block the next packet forever.
+	// 1024 is wireguard-go's iOS default ceiling. Buffers are allocated on demand.
+	wgbackend.SetMaxBatchSizeOverride(1)
+	wgbackend.SetPreallocatedBuffersPerPool(1024)
+}
+
+// The mobile SDK exposes time.Time.String(), with an optional zone name
+// and monotonic suffix. Zero means no recorded handshake. Don't interpret
+// an unrecognised timestamp as a successful handshake.
+func handshakeUnix(s string) (int64, bool) {
+	parts := strings.Fields(s)
+	if len(parts) < 3 {
+		return 0, false
+	}
+	t, err := time.Parse("2006-01-02 15:04:05 -0700", strings.Join(parts[:3], " "))
+	if err != nil {
+		return 0, false
+	}
+	if t.IsZero() || t.Unix() <= 0 {
+		return 0, true
+	}
+	return t.Unix(), true
+}
 
 // There is exactly one owner of NEPacketTunnelFlow. Classification happens on the
 // original IP packet, before sniffing, fake DNS, proxy groups or a MATCH rule.
@@ -198,14 +227,14 @@ func socketPair() (*os.File, *os.File, error) {
 }
 
 type Router struct {
-	routes                          atomic.Pointer[policy]
-	mesh                            *queue
-	proxy                           *proxyTun
-	output                          *queue
-	side, peer                      *os.File
-	ready                           atomic.Bool
-	closed                          atomic.Bool
-	internetTX, meshTX, rx, dropped atomic.Uint64
+	routes                                  atomic.Pointer[policy]
+	mesh                                    *queue
+	proxy                                   *proxyTun
+	output                                  *queue
+	side, peer                              *os.File
+	ready                                   atomic.Bool
+	closed                                  atomic.Bool
+	internetTX, meshTX, meshRX, rx, dropped atomic.Uint64
 }
 
 func NewRouter() (*Router, error) {
@@ -274,8 +303,8 @@ func (r *Router) readMesh() {
 		if e != nil {
 			return
 		}
-		if _, ok := packetDestination(b[:n]); ok {
-			r.output.offer(b[:n])
+		if _, ok := packetDestination(b[:n]); ok && r.output.offer(b[:n]) {
+			r.meshRX.Add(uint64(n))
 		}
 	}
 }
