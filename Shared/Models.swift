@@ -50,6 +50,10 @@ struct MeshPeer: Decodable, Identifiable {
     let state: String
     let relayed: Bool
     let lastHandshake: Int64?
+    let wgTx: Int64?
+    let wgRx: Int64?
+    let appTx: Int64?
+    let appRx: Int64?
     var id: String { name + "/" + ip }
     var linked: Bool { state == "connected" }
     var label: String {
@@ -60,13 +64,26 @@ struct MeshPeer: Decodable, Identifiable {
         default: return "状态未知"
         }
     }
+    var hasRecentHandshake: Bool {
+        guard let time = handshakeTime else { return false }
+        return (0...210).contains(Date().timeIntervalSince(time))
+    }
     var handshakeTime: Date? {
         guard let lastHandshake, lastHandshake > 0 else { return nil }
         return Date(timeIntervalSince1970: TimeInterval(lastHandshake))
     }
 }
 
+struct OverlayRoute: Decodable {
+    let destination: String
+    let mask: String
+    let bits: Int
+}
+
 struct Reply: Decodable {
+    var routes: [OverlayRoute]?
+    var diagnostics: TunnelDiagnostics?
+    var fresh: Bool?
     var error: String?
     var summary: Preview?
     var link: String?
@@ -85,8 +102,10 @@ struct Reply: Decodable {
 
     var peerSummary: String {
         guard let peers else { return "正在读取连接状态" }
-        let linked = peers.filter(\.linked).count
-        return "\(peers.count) 台设备，\(linked) 条连接"
+        if online == false { return "私网正在重连" }
+        if fresh == false { return "握手状态暂不可用" }
+        let recent = peers.filter { $0.linked && $0.hasRecentHandshake }.count
+        return "\(peers.count) 台设备，\(recent) 台近期握手"
     }
 }
 

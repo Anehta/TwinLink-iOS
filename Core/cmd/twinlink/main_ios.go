@@ -24,10 +24,21 @@ func TLSend(p unsafe.Pointer, n C.int) {
 }
 
 //export TLRead
-func TLRead(p unsafe.Pointer, n C.int) C.int {
+func TLRead(p unsafe.Pointer, n C.int, mesh *C.int) C.int {
 	if p == nil || n < 1 || n > 65535 {
 		return 0
 	}
-	return C.int(core.ReadPacket(unsafe.Slice((*byte)(p), int(n))))
+	count, private := core.ReadPacket(unsafe.Slice((*byte)(p), int(n)))
+	if mesh != nil {
+		*mesh = 0
+		if private {
+			*mesh = 1
+		}
+	}
+	return C.int(count)
 }
+
+//export TLRejected
+func TLRejected(mesh C.int) { core.RejectPacket(mesh != 0) }
+
 func main() {}

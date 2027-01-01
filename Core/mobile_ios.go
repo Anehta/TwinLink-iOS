@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/netbirdio/netbird/client/iface/wgbackend"
 	nb "github.com/netbirdio/netbird/client/ios/NetBirdSDK"
+	"github.com/netbirdio/wireguard-go/device"
 	"github.com/sirupsen/logrus"
 )
 
@@ -25,7 +27,25 @@ func init() {
 	runtime.GOMAXPROCS(2)
 	debug.SetMemoryLimit(31 << 20)
 	configureMobileWireGuard()
-	wgbackend.CreateTUNFromFile = newSocketTun
+	wgbackend.CreateTUNFromFile = func(f *os.File, _ int) (wgbackend.TUN, error) {
+		if c := current.Load(); c != nil && !c.bad() {
+			return c.router.newTun(f)
+		}
+		return nil, os.ErrClosed
+	}
+	build := wgbackend.NewDevice
+	wgbackend.NewDevice = func(t wgbackend.TUN, b wgbackend.Bind, l *device.Logger) *wgbackend.Device {
+		if c := current.Load(); c != nil && !c.bad() {
+			b = measuredBind(b, &c.router.diag)
+		}
+		return build(t, b, l)
+	}
+	logrus.AddHook(statusHook{active: func() *diagnostics {
+		if c := current.Load(); c != nil {
+			return &c.router.diag
+		}
+		return nil
+	}})
 }
 
 type fields map[string]any
@@ -54,6 +74,7 @@ type engine struct {
 	abort    chan struct{}
 	halt     sync.Once
 	invalid  atomic.Bool
+	probing  atomic.Bool
 }
 
 var current atomic.Pointer[engine]
@@ -67,6 +88,16 @@ func (c *engine) OnDisconnecting()                {}
 func (c *engine) OnAddressChanged(string, string) {}
 func (c *engine) OnPeersListChanged(int)          {}
 func (c *engine) OnStateChanged(state int) {
+	switch state {
+	case nb.ClientStateConnected:
+		c.router.diag.event(eventReady)
+	case nb.ClientStateConnecting:
+		c.router.diag.event(eventConnecting)
+	case nb.ClientStateNoNetwork:
+		c.router.diag.event(eventNoNetwork)
+	default:
+		c.router.diag.event(eventOffline)
+	}
 	c.router.ready.Store(state == nb.ClientStateConnected && !c.invalid.Load() && !c.router.closed.Load())
 }
 func (c *engine) ApplyDns(string) {} // The one local resolver owns both DNS families.
@@ -93,6 +124,7 @@ func (c *engine) SetInterfaceIP(v4, v6 string) {
 		return
 	}
 	c.v4, c.v6 = v4, v6
+	c.router.diag.event(eventRouteChange)
 	c.rebuildLocked()
 }
 func (c *engine) OnNetworkChanged(csv string) {
@@ -133,6 +165,7 @@ func (c *engine) hostMap() (HostTable, string) {
 		if p == nil {
 			continue
 		}
+		c.flows(p)
 		name := strings.ToLower(strings.Trim(p.FQDN, "."))
 		if name == "" || strings.ContainsAny(name, "+/* \r\n") {
 			continue
@@ -166,6 +199,10 @@ func (c *engine) dispose() {
 	select {
 	case <-c.finished:
 	case <-time.After(2 * time.Second):
+		// SDK constructors use the current router. Do not expose another
+		// generation until this client can no longer create devices.
+		go func() { <-c.finished; current.CompareAndSwap(c, nil) }()
+		return
 	}
 	current.CompareAndSwap(c, nil)
 }
@@ -211,6 +248,7 @@ func start(q Request) (result fields, problem error) {
 		return nil, errors.New("请重新登录 NetBird")
 	}
 	c.client.SetConnectionListener(c)
+	router.diag.event(eventStart)
 	current.Store(c)
 	defer func() {
 		if result == nil {
@@ -221,6 +259,7 @@ func start(q Request) (result fields, problem error) {
 	go func() {
 		defer close(c.finished)
 		_ = c.client.Run(fd, "twinlink0", nb.NewEnvList())
+		c.router.diag.event(eventTunnelEnded)
 		router.ready.Store(false)
 	}()
 	deadline := time.NewTimer(28 * time.Second)
@@ -252,7 +291,8 @@ func start(q Request) (result fields, problem error) {
 				return nil, errors.New("启动期间网络已变更，请重新连接")
 			}
 			activePackets.Store(router)
-			return fields{"ip": address(v4), "ipv6": address(v6)}, nil
+			router.sample()
+			return fields{"ip": address(v4), "ipv6": address(v6), "routes": interfaceRoutes(v4, v6)}, nil
 		}
 	}
 }
@@ -268,21 +308,29 @@ func stop() {
 		c.dispose()
 	}
 }
-func statistics() fields {
-	c := current.Load()
-	if c == nil || c.bad() {
-		return fields{"ended": true}
+func (c *engine) flows(p *nb.PeerInfo) (tx, rx uint64) {
+	for _, s := range []string{p.IP, p.IPv6} {
+		if ip, err := netip.ParseAddr(address(s)); err == nil {
+			if flow := c.router.peers.track(ip); flow != nil {
+				tx += flow.sent.Load()
+				rx += flow.received.Load()
+			}
+		}
 	}
-	r := c.router
-	// Refresh only on a foreground stats request. The SDK otherwise caches
-	// handshake times indefinitely, even when a relay transport is connected.
-	fresh := c.client.RefreshWireGuardStats() == nil
+	return
+}
+
+func (c *engine) samplePeers() (peers []fields, fresh bool) {
+	fresh = c.client.RefreshWireGuardStats() == nil
 	d := c.client.GetStatusDetails()
-	peers := make([]fields, 0, d.Size())
+	peers = make([]fields, 0, min(d.Size(), 200))
 	for i := 0; i < d.Size() && i < 200; i++ {
 		if p := d.Get(i); p != nil {
 			peer := fields{"name": strings.TrimSuffix(p.FQDN, "."), "ip": address(p.IP), "state": strings.ToLower(p.ConnStatus), "relayed": p.Relayed}
+			peer["appTx"], peer["appRx"] = c.flows(p)
 			if fresh {
+				peer["wgRx"] = p.BytesRx
+				peer["wgTx"] = p.BytesTx
 				if at, ok := handshakeUnix(p.LastWireguardHandshake); ok {
 					peer["lastHandshake"] = at
 				}
@@ -290,10 +338,58 @@ func statistics() fields {
 			peers = append(peers, peer)
 		}
 	}
-	v4, _ := c.addresses()
-	lost := r.dropped.Load() + r.output.lost.Load() + r.mesh.lost.Load() + r.proxy.rx.lost.Load()
-	return fields{"online": r.ready.Load(), "ip": address(v4), "peers": peers, "meshTx": r.meshTX.Load(), "meshRx": r.meshRX.Load(), "internetTx": r.internetTX.Load(), "rx": r.rx.Load(), "dropped": lost}
+	// Keep the anonymous P numbers consistent between onscreen refreshes.
+	sort.SliceStable(peers, func(i, j int) bool { return peers[i]["ip"].(string) < peers[j]["ip"].(string) })
+	return
 }
+
+func statistics() fields {
+	c := current.Load()
+	if c == nil || c.bad() {
+		return fields{"ended": true}
+	}
+	r := c.router
+	v4, _ := c.addresses()
+	reply := fields{"online": r.ready.Load(), "ip": address(v4), "meshTx": r.meshTX.Load(), "meshRx": r.meshRX.Load(), "internetTx": r.internetTX.Load(), "rx": r.rx.Load(), "dropped": r.losses()}
+	// A stalled SDK lock must not hide the very counters needed to diagnose it.
+	// At most one refresh may be outstanding, including after the UI times out.
+	var peers []fields
+	var fresh bool
+	if c.probing.CompareAndSwap(false, true) {
+		type result struct {
+			peers []fields
+			fresh bool
+		}
+		done := make(chan result, 1)
+		go func() {
+			defer c.probing.Store(false)
+			defer func() {
+				if recover() != nil {
+					done <- result{}
+				}
+			}()
+			items, ok := c.samplePeers()
+			done <- result{items, ok}
+		}()
+		select {
+		case status := <-done:
+			peers, fresh = status.peers, status.fresh
+			if !fresh {
+				r.diag.event(eventRefreshError)
+			}
+		case <-time.After(900 * time.Millisecond):
+			r.diag.event(eventStatsBusy)
+		}
+	}
+	if !fresh {
+		r.diag.refreshErrors.Add(1)
+	}
+	reply["peers"] = peers
+	reply["fresh"] = fresh
+	reply["diagnostics"] = r.report()
+	return reply
+}
+
 func request(q Request) (fields, error) {
 	switch q.Op {
 	case "inspect":
@@ -320,9 +416,20 @@ func request(q Request) (fields, error) {
 		return statistics(), nil
 	case "alive":
 		c := current.Load()
-		return fields{"ended": c == nil || c.bad()}, nil
+		if c == nil || c.bad() {
+			return fields{"ended": true}, nil
+		}
+		c.router.sample()
+		return fields{"ended": false}, nil
 	case "network":
 		if c := current.Load(); c != nil && !c.bad() {
+			if !q.Available {
+				c.router.diag.event(eventPathDown)
+			} else if q.Changed {
+				c.router.diag.event(eventPathChange)
+			} else {
+				c.router.diag.event(eventPathUp)
+			}
 			c.client.SetNetworkAvailable(q.Available)
 			if q.Available && q.Changed {
 				c.client.NotifyNetworkChange()
@@ -354,9 +461,14 @@ func SendPacket(buf []byte) {
 		r.Send(buf)
 	}
 }
-func ReadPacket(buf []byte) int {
+func ReadPacket(buf []byte) (int, bool) {
 	if r := activePackets.Load(); r != nil {
-		return r.Receive(buf)
+		return r.readFrame(buf)
 	}
-	return 0
+	return 0, false
+}
+func RejectPacket(private bool) {
+	if r := activePackets.Load(); r != nil {
+		r.systemRejected(private)
+	}
 }

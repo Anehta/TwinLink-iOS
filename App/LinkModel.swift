@@ -53,6 +53,9 @@ enum Subscription {
     @Published private(set) var profile = Profile()
     @Published private(set) var summary: Preview?
     @Published private(set) var stats: Reply?
+    @Published private(set) var diagnostic: DiagnosticSnapshot?
+    @Published private(set) var delayed = false
+    private var pollID: UInt64 = 0
     @Published private(set) var status: NEVPNStatus = .disconnected
     @Published private(set) var busy = false
     @Published private(set) var working = false
@@ -80,7 +83,9 @@ enum Subscription {
     var locked: Bool { busy || working || (status != .disconnected && status != .invalid) }
     var title: String {
         switch status {
-        case .connected: return stats?.online == false ? "私网重连中" : "已连接"
+        case .connected:
+            if delayed { return "状态待更新" }
+            return stats?.online == false ? "私网重连中" : "VPN 已连接"
         case .connecting, .reasserting: return "连接中"
         case .disconnecting: return "正在断开"
         default: return profile.identity.isEmpty ? "等待设置" : "未连接"
@@ -125,19 +130,30 @@ enum Subscription {
             _ = try await Core.query(Request(op: "validate", settings: routing))
             let sample = """
             {"peers":[
-                {"name":"a","ip":"","state":"idle","relayed":false},
+                {"name":"private-fixture.invalid","ip":"192.0.2.19","state":"idle","relayed":false},
                 {"name":"b","ip":"","state":"connecting","relayed":false},
-                {"name":"c","ip":"","state":"connected","relayed":true,"lastHandshake":0},
+                {"name":"c","ip":"","state":"connected","relayed":true,"lastHandshake":0,"wgTx":148,"wgRx":92,"appTx":4,"appRx":0},
                 {"name":"d","ip":"","state":"connected","relayed":false,"lastHandshake":1234567890}
-            ],"meshRx":456}
+            ],"meshRx":456,"fresh":true,"online":true,
+              "diagnostics":{"counts":{"format":1,"ok":1,"t":45,"system":39,"in":4,"take":4,"tx":8,"out":0,"ios":0,
+                "relay":3,"wg":3,"timeouts":1,"capacity":128,"relayCap":64,"private-fixture.invalid":4321},
+              "samples":[{"t":0,"ok":1},{"t":40,"ok":1,"in":4,"take":4,"relay":3,"wg":3,"timeouts":1}],
+              "events":[[0,1],[2,2],[3,9],[33,11]]}}
             """
             let status = try JSONDecoder().decode(Reply.self, from: Data(sample.utf8))
             guard let peers = status.peers, peers.map(\.label) == ["空闲", "连接中", "中继", "直连"],
-                  peers[2].handshakeTime == nil, peers[3].handshakeTime != nil, status.meshRx == 456 else {
-                throw LinkError("私网设备状态自检失败")
+                  peers[2].handshakeTime == nil, peers[3].handshakeTime != nil, status.meshRx == 456,
+                  let report = DiagnosticSnapshot(status), report.eventLines.count == 4,
+                  report.export.contains("P3 中继 无 148/92 4/0"), report.summary.contains("握手超时"),
+                  !report.export.contains("private-fixture"), !report.export.contains("192.0.2.19") else {
+                throw LinkError("私网诊断自检失败")
+            }
+            if ProcessInfo.processInfo.arguments.contains("--diagnostic-screen") {
+                diagnostic = report
             }
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            try Data("Swift-C-Go-AnyTLS-OK".utf8).write(to: docs.appendingPathComponent("bridge-check"), options: .atomic)
+            let marker = diagnostic == nil ? "bridge-check" : "diagnostic-check"
+            try Data("Swift-C-Go-AnyTLS-OK".utf8).write(to: docs.appendingPathComponent(marker), options: .atomic)
         } catch { report(error) }
     }
     #endif
@@ -154,7 +170,13 @@ enum Subscription {
     }
     func changed() {
         let new = manager?.connection.status ?? .disconnected
-        if status != new { status = new }
+        if status != new {
+            status = new
+            pollID &+= 1
+            lastStats = .distantPast
+            delayed = false
+            if new == .connected { diagnostic = nil }
+        }
         if active {
             awaitingConnection = false
             fetchStats()
@@ -173,15 +195,38 @@ enum Subscription {
             }
         }
     }
-    private func fetchStats() {
-        guard Date().timeIntervalSince(lastStats) > 1.5,
+    func fetchStats(force: Bool = false) {
+        guard active, (force || Date().timeIntervalSince(lastStats) > 1.5),
               let session = manager?.connection as? NETunnelProviderSession else { return }
         lastStats = Date()
-        try? session.sendProviderMessage(Data("stats".utf8)) { [weak self] data in
-            guard let data, let reply = try? JSONDecoder().decode(Reply.self, from: data) else { return }
-            Task { @MainActor in
-                if self?.active == true { self?.stats = reply }
+        pollID &+= 1
+        let poll = pollID
+        if let last = diagnostic, Date().timeIntervalSince(last.captured) > 7 {
+            stats = nil
+            delayed = true
+        }
+        do {
+            try session.sendProviderMessage(Data("stats".utf8)) { [weak self] data in
+                let reply = data.flatMap { try? JSONDecoder().decode(Reply.self, from: $0) }
+                Task { @MainActor in
+                    guard let self, self.active, self.pollID == poll else { return }
+                    guard let reply, reply.ended != true, reply.error == nil else {
+                        self.delayed = true
+                        self.stats = nil
+                        return
+                    }
+                    self.stats = reply
+                    if let sample = DiagnosticSnapshot(reply) {
+                        self.diagnostic = sample
+                        self.delayed = false
+                    } else {
+                        self.delayed = true
+                    }
+                }
             }
+        } catch {
+            delayed = true
+            stats = nil
         }
     }
     func report(_ error: Error) {
@@ -225,6 +270,7 @@ enum Subscription {
                     next.device = device
                     next.identity = identity
                     try save(next)
+                    diagnostic = nil
                     return true
                 }
             }
@@ -242,6 +288,7 @@ enum Subscription {
             next.device = Profile().device
             next.routing.privateRoutes = []
             try save(next)
+            diagnostic = nil
         } catch { report(error) }
     }
     func clearAll() async {
@@ -249,6 +296,7 @@ enum Subscription {
         do {
             try Vault.clear()
             profile = Profile()
+            diagnostic = nil
             summary = nil
             if let manager {
                 try await manager.removeFromPreferences()

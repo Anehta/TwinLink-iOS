@@ -117,7 +117,7 @@ func meshTransport(t *testing.T, r *Router, local, remote netip.Addr, relayed bo
 	n, e := unix.Dup(int(r.peer.Fd()))
 	check(t, e)
 	check(t, unix.SetNonblock(n, true))
-	a, e := newSocketTun(os.NewFile(uintptr(n), "mesh-test"), MTU)
+	a, e := r.newTun(os.NewFile(uintptr(n), "mesh-test"))
 	check(t, e)
 	b, server, e := netstack.CreateNetTUN([]netip.Addr{remote}, nil, MTU)
 	check(t, e)
@@ -142,7 +142,7 @@ func meshTransport(t *testing.T, r *Router, local, remote netip.Addr, relayed bo
 	} else {
 		transport = conn.NewDefaultBind()
 	}
-	left, lkey, _ := peer(t, a, transport)
+	left, lkey, _ := peer(t, a, measuredBind(transport, &r.diag))
 	if ice, ok := transport.(*bind.ICEBind); ok {
 		link, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(endpoint))
 		check(t, err)
@@ -387,6 +387,15 @@ func TestRelayedPrivateHTTPS(t *testing.T) {
 	}
 	if r.meshTX.Load() == 0 || r.meshRX.Load() == 0 || r.internetTX.Load() != 0 {
 		t.Fatal("HTTPS did not stay on the private tunnel")
+	}
+	c := r.report().Counts
+	for _, key := range []string{"in", "take", "tx", "relay", "wg", "out", "ios"} {
+		if c[key] == 0 {
+			t.Fatalf("no traffic through %s", key)
+		}
+	}
+	if c["privateReject"] != 0 || c["wireInvalid"] != 0 || c["readErr"] != 0 || c["source"] != 0 {
+		t.Fatalf("unexpected delivery errors: %v", c)
 	}
 }
 

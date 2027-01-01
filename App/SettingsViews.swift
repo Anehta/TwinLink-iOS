@@ -59,7 +59,8 @@ struct MeshView: View {
             }
             if model.ready {
                 Section {
-                    NavigationLink("额外私网路由") { RoutesView() }.disabled(model.locked)
+                    NavigationLink("额外私网路由") { RoutesView() }
+                NavigationLink("连接诊断") { DiagnosticsView() }.disabled(model.locked)
                     Button("移除本机身份", role: .destructive) { confirm = true }.disabled(model.locked)
                 }
             }
@@ -224,7 +225,10 @@ struct PeersView: View {
                 LabeledContent("丢弃的数据包", value: String(model.stats?.dropped ?? 0))
             }
             Section {
-                ForEach(model.stats?.peers ?? []) { peer in
+                if model.delayed || model.stats?.fresh == false {
+                    Text("握手状态暂不可用，诊断页仍可查看已采集的计数。").font(.footnote).foregroundStyle(.orange)
+                }
+                ForEach(Array((model.stats?.peers ?? []).enumerated()), id: \.element.id) { index, peer in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
                             Text(peer.name.isEmpty ? peer.ip : peer.name).font(.callout.weight(.medium))
@@ -235,10 +239,16 @@ struct PeersView: View {
                                 .fixedSize(horizontal: true, vertical: false)
                         }
                         Text(peer.ip).font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                        Text("P\(index + 1) · 私网发 \(peer.appTx ?? 0) 包 · 收 \(peer.appRx ?? 0) 包")
+                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        if let tx = peer.wgTx, let rx = peer.wgRx {
+                            Text("WireGuard 发 \(bytes(tx)) · 收 \(bytes(rx))")
+                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        }
                         if peer.linked {
                             if let time = peer.handshakeTime {
-                                Text("上次握手 \(time.formatted(date: .omitted, time: .standard))")
-                                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                Text("上次握手 \(time.formatted(date: .omitted, time: .standard))\(peer.hasRecentHandshake ? "" : " · 较早")")
+                                    .font(.caption).monospacedDigit().foregroundStyle(peer.hasRecentHandshake ? Color.secondary : Color.orange)
                             } else {
                                 Text(peer.lastHandshake == nil ? "握手状态未知" : "等待 WireGuard 握手")
                                     .font(.caption).foregroundStyle(.orange)
@@ -251,6 +261,7 @@ struct PeersView: View {
             } footer: {
                 Text("空闲时，访问私网地址会触发连接。直连和中继表示传输方式。打开私网页面时，可观察上方的私网接收量是否增加。")
             }
+            NavigationLink("连接诊断") { DiagnosticsView() }
         }.navigationTitle("私网设备").navigationBarTitleDisplayMode(.inline)
     }
 }

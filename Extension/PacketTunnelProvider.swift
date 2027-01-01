@@ -8,6 +8,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let work = DispatchQueue(label: "TwinLink.Lifecycle", qos: .userInitiated)
     private let reader = DispatchQueue(label: "TwinLink.Packets", qos: .userInitiated)
     private let pathQueue = DispatchQueue(label: "TwinLink.Path")
+    private let diagnosticsQueue = DispatchQueue(label: "TwinLink.Diagnostics", qos: .utility)
     private var monitor: NWPathMonitor?
     private var lastPath: String?
     private let lock = NSLock()
@@ -40,7 +41,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                                        device: profile.device, directory: folder.path,
                                                        version: UIDevice.current.systemVersion))
                 guard isCurrent(token), let ip = response.ip, !ip.isEmpty else { throw LinkError("未取得私网地址") }
-                let config = makeSettings(ip, response.ipv6 ?? "")
+                let config = makeSettings(ip, response.ipv6 ?? "", response.routes ?? [])
                 setTunnelNetworkSettings(config) { [self] error in
                     work.async { [self] in
                         guard isCurrent(token), error == nil else {
@@ -61,14 +62,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func makeSettings(_ ip: String, _ ipv6: String) -> NEPacketTunnelNetworkSettings {
+    private func makeSettings(_ ip: String, _ ipv6: String, _ routes: [OverlayRoute]) -> NEPacketTunnelNetworkSettings {
         let result = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         let v4 = NEIPv4Settings(addresses: [ip], subnetMasks: ["255.255.255.255"])
-        v4.includedRoutes = [NEIPv4Route.default()]
+        v4.includedRoutes = [NEIPv4Route.default()] + routes.compactMap { route -> NEIPv4Route? in
+            guard !route.mask.isEmpty, (2..<32).contains(route.bits) else { return nil }
+            return NEIPv4Route(destinationAddress: route.destination, subnetMask: route.mask)
+        }
         result.ipv4Settings = v4
         let v6 = NEIPv6Settings(addresses: [ipv6.isEmpty ? "fdfe:dcba:9876::1" : ipv6],
                                 networkPrefixLengths: [128])
-        v6.includedRoutes = [NEIPv6Route.default()]
+        v6.includedRoutes = [NEIPv6Route.default()] + routes.compactMap { route -> NEIPv6Route? in
+            guard route.mask.isEmpty, (2..<128).contains(route.bits) else { return nil }
+            return NEIPv6Route(destinationAddress: route.destination, networkPrefixLength: NSNumber(value: route.bits))
+        }
         result.ipv6Settings = v6
         let dns = NEDNSSettings(servers: ["198.18.0.2", "fdfe:dcba:9876::2"])
         dns.matchDomains = [""]
@@ -91,12 +98,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func sendToSystem(_ token: UInt64) {
         var buf = [UInt8](repeating: 0, count: 65535)
         while isCurrent(token) {
-            let count = buf.withUnsafeMutableBytes { TLRead($0.baseAddress, Int32($0.count)) }
+            var mesh: Int32 = 0
+            let count = buf.withUnsafeMutableBytes { TLRead($0.baseAddress, Int32($0.count), &mesh) }
             guard count > 0, isCurrent(token) else { break }
             autoreleasepool {
                 let family = buf[0] >> 4 == 6 ? AF_INET6 : AF_INET
                 let data = Data(buf.prefix(Int(count)))
-                _ = packetFlow.writePackets([data], withProtocols: [NSNumber(value: family)])
+                if !packetFlow.writePackets([data], withProtocols: [NSNumber(value: family)]) {
+                    TLRejected(mesh)
+                }
             }
         }
     }
@@ -129,10 +139,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         guard messageData == Data("stats".utf8) else { completionHandler?(nil); return }
-        let out = "{\"op\":\"stats\"}".withCString { TLRequest($0) }
-        guard let out else { completionHandler?(nil); return }
-        defer { TLFree(out) }
-        completionHandler?(Data(bytes: out, count: strlen(out)))
+        diagnosticsQueue.async {
+            let out = "{\"op\":\"stats\"}".withCString { TLRequest($0) }
+            guard let out else { completionHandler?(nil); return }
+            defer { TLFree(out) }
+            completionHandler?(Data(bytes: out, count: strlen(out)))
+        }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {

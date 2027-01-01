@@ -33,7 +33,21 @@ for attempt in {1..60}; do
     echo "Native Swift to Go AnyTLS inspection and validation passed"
     sleep 3
     xcrun simctl io "$device" screenshot --type=png build/TwinLink-simulator.png
-    exit 0
+    xcrun simctl terminate "$device" "$bundle"
+    result="$data/Documents/diagnostic-check"
+    [[ ! -e "$result" ]] || { echo "Unexpected diagnostic state"; exit 1; }
+    xcrun simctl launch "$device" "$bundle" --core-smoke --diagnostic-screen -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
+    for retry in {1..40}; do
+      if [[ -f "$result" ]] && grep -Fxq 'Swift-C-Go-AnyTLS-OK' "$result"; then
+        sleep 2
+        xcrun simctl io "$device" screenshot --type=png build/TwinLink-diagnostics.png
+        echo "Diagnostic report, field allowlist and synthetic view passed"
+        exit 0
+      fi
+      sleep 1
+    done
+    echo "The simulator did not finish the diagnostic check" >&2
+    exit 1
   fi
   sleep 1
 done

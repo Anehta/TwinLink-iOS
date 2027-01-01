@@ -9,10 +9,21 @@ import NetworkExtension
     var body: some Scene {
         WindowGroup {
             ZStack {
-                NavigationStack { Dashboard() }
+                NavigationStack {
+                    #if targetEnvironment(simulator)
+                    if ProcessInfo.processInfo.arguments.contains("--diagnostic-screen") {
+                        DiagnosticsView()
+                    } else { Dashboard() }
+                    #else
+                    Dashboard()
+                    #endif
+                }
                     .tint(Color.accentTeal)
                     .environmentObject(model)
                     .task { await model.load() }
+                    .onChange(of: phase) { value in
+                        if value == .active { model.changed() }
+                    }
                     .onReceive(NotificationCenter.default.publisher(for: .NEVPNStatusDidChange)) { _ in model.changed() }
                     .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
                         if phase == .active { model.changed() }
@@ -145,6 +156,12 @@ struct Dashboard: View {
                     NavigationLink { PeersView() } label: {
                         LinkRow(icon: "desktopcomputer", color: .orange, title: "私网设备",
                                 subtitle: model.stats?.peerSummary ?? "正在读取连接状态", detail: "查看")
+                    }.buttonStyle(.plain).background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+                }
+                if model.active || model.diagnostic != nil {
+                    NavigationLink { DiagnosticsView() } label: {
+                        LinkRow(icon: "waveform.path.ecg", color: .accentTeal, title: "连接诊断",
+                                subtitle: model.active ? "收发、握手和缓冲记录" : "查看上次连接的记录", detail: "查看")
                     }.buttonStyle(.plain).background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
                 }
                 Label("私网流量优先交给 NetBird。更换节点或策略前请先断开。", systemImage: "lock.shield")

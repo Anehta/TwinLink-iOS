@@ -74,12 +74,14 @@ jobs:
       - name: Check the simulator launch and subscription parser
         if: inputs.simulator
         run: bash Scripts/simulator.sh
-      - name: Upload the empty, offline onboarding screen
+      - name: Upload offline onboarding and synthetic diagnostics screens
         if: inputs.simulator
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TwinLink-simulator
-          path: build/TwinLink-simulator.png
+          path: |
+            build/TwinLink-simulator.png
+            build/TwinLink-diagnostics.png
           if-no-files-found: error
           retention-days: 2
   sign:
